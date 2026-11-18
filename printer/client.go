@@ -162,6 +162,7 @@ func (c *Client) RunBedLevelingRoutine() error {
 		"G29 P1",
 		"G29 P3",
 		"G29 S0",
+		"M500", // persist storage slot 0 so the mesh is loaded at boot
 		"G29 L0",
 		"M420 S1",
 	}
@@ -174,7 +175,17 @@ func (c *Client) RunBedLevelingRoutine() error {
 }
 
 func (c *Client) PrintValidationPattern() error {
-	return c.SendRaw("G26 H220 P0.5 L0.15")
+	cmds := []string{
+		"G28",                 // G26 refuses to run unless homed
+		"M420 L0",             // load the stored mesh (in-memory mesh is zeroed at boot otherwise)
+		"G26 H220 P0.5 L0.15", // G26 enables leveling itself
+	}
+	for _, cmd := range cmds {
+		if err := c.SendRaw(cmd); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // internal
