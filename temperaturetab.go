@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/andlabs/ui"
 
@@ -22,10 +24,13 @@ type tempTab struct {
 	hotBtn     *ui.Button
 	bedBtn     *ui.Button
 	monitoring bool
+
+	hotPlot, bedPlot *tempPlot
+	plotArea         *ui.Area
 }
 
 func newTempTab(client *printer.Client) *tempTab {
-	t := &tempTab{client: client}
+	t := &tempTab{client: client, hotPlot: newTempPlot("Hotend"), bedPlot: newTempPlot("Bed")}
 	client.AddTempListener(t.onTempUpdate)
 	return t
 }
@@ -83,17 +88,30 @@ func (t *tempTab) Build() ui.Control {
 	grid.Append(t.bedEntry, 2, 1, 1, 1, true, ui.AlignFill, false, ui.AlignFill)
 	grid.Append(t.bedBtn, 3, 1, 1, 1, false, ui.AlignFill, false, ui.AlignFill)
 
-	vbox.Append(grid, false)
+	// The plots are one Area in an expanding grid row. Appended stretchy to
+	// vbox (directly or in a Box, even inside the grid) they squeezed the
+	// grid's entries on macOS, and as two expanding grid rows the second got
+	// no height.
+	t.plotArea = ui.NewArea(tempPlots{t.hotPlot, t.bedPlot})
+	grid.Append(t.plotArea, 0, 2, 4, 1, true, ui.AlignFill, true, ui.AlignFill)
+
+	vbox.Append(grid, true)
 
 	t.OnConnectionChanged(false)
 	return vbox
 }
 
-func (t *tempTab) onTempUpdate(hCurrent, hTarget, bCurrent, bTarget string) {
+func (t *tempTab) onTempUpdate(hCurrent, hTarget, bCurrent, bTarget, hPower, bPower string) {
 	if !t.monitoring {
 		return
 	}
+	now := time.Now()
 	ui.QueueMain(func() {
+		addSample(t.hotPlot, now, hCurrent, hTarget, hPower)
+		addSample(t.bedPlot, now, bCurrent, bTarget, bPower)
+		if t.plotArea != nil {
+			t.plotArea.QueueRedrawAll()
+		}
 		if t.hotLabel != nil {
 			t.hotLabel.SetText(fmt.Sprintf("%s / %s", hCurrent, hTarget))
 		}
@@ -101,6 +119,24 @@ func (t *tempTab) onTempUpdate(hCurrent, hTarget, bCurrent, bTarget string) {
 			t.bedLabel.SetText(fmt.Sprintf("%s / %s", bCurrent, bTarget))
 		}
 	})
+}
+
+// addSample records a reading on p. A report can carry only one heater, so
+// an empty current value is skipped. A missing power value is NaN.
+func addSample(p *tempPlot, now time.Time, current, target, power string) {
+	cur, err := strconv.ParseFloat(strings.TrimSpace(current), 64)
+	if err != nil {
+		return
+	}
+	tgt, err := strconv.ParseFloat(strings.TrimSpace(target), 64)
+	if err != nil {
+		tgt = math.NaN()
+	}
+	pow, err := strconv.ParseFloat(strings.TrimSpace(power), 64)
+	if err != nil {
+		pow = math.NaN()
+	}
+	p.Add(tempSample{t: now, current: cur, target: tgt, power: pow})
 }
 
 func (t *tempTab) resetLabels() {

@@ -15,7 +15,7 @@ type Client struct {
 	mu             sync.Mutex
 	link           *link // the open connection; see ack.go
 	logListeners   []func(string)
-	tempListeners  []func(hCurrent, hTarget, bCurrent, bTarget string)
+	tempListeners  []func(hCurrent, hTarget, bCurrent, bTarget, hPower, bPower string)
 	bedListeners   []func(string)
 	monitoring     bool
 	hotTarget      float64
@@ -37,7 +37,9 @@ func (c *Client) AddLogListener(f func(string)) {
 	c.logListeners = append(c.logListeners, f)
 }
 
-func (c *Client) AddTempListener(f func(hCurrent, hTarget, bCurrent, bTarget string)) {
+// AddTempListener registers f for temperature reports. hPower and bPower are
+// the heater PWM values (0..127) from "@:" and "B@:", or "" when absent.
+func (c *Client) AddTempListener(f func(hCurrent, hTarget, bCurrent, bTarget, hPower, bPower string)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.tempListeners = append(c.tempListeners, f)
@@ -245,12 +247,12 @@ func (c *Client) broadcastLog(text string) {
 	}
 }
 
-func (c *Client) broadcastTemp(hCurrent, hTarget, bCurrent, bTarget string) {
+func (c *Client) broadcastTemp(hCurrent, hTarget, bCurrent, bTarget, hPower, bPower string) {
 	c.mu.Lock()
-	listeners := append([]func(string, string, string, string){}, c.tempListeners...)
+	listeners := append([]func(string, string, string, string, string, string){}, c.tempListeners...)
 	c.mu.Unlock()
 	for _, f := range listeners {
-		f(hCurrent, hTarget, bCurrent, bTarget)
+		f(hCurrent, hTarget, bCurrent, bTarget, hPower, bPower)
 	}
 }
 
@@ -282,8 +284,26 @@ func (c *Client) consumeTempLine(line string, reHot, reBed *regexp.Regexp) {
 		bcur, btar = m[1], m[2]
 	}
 	if hcur != "" || bcur != "" {
-		c.broadcastTemp(hcur, htar, bcur, btar)
+		hpow, bpow := parseHeaterPower(line)
+		c.broadcastTemp(hcur, htar, bcur, btar, hpow, bpow)
 	}
+}
+
+var (
+	reHotPower = regexp.MustCompile(`(?:^|\s)@:([0-9]+)`)
+	reBedPower = regexp.MustCompile(`B@:([0-9]+)`)
+)
+
+// parseHeaterPower returns the hotend ("@:") and bed ("B@:") PWM values in
+// a temperature report, or "" for each that is missing.
+func parseHeaterPower(line string) (hot, bed string) {
+	if m := reHotPower.FindStringSubmatch(line); m != nil {
+		hot = m[1]
+	}
+	if m := reBedPower.FindStringSubmatch(line); m != nil {
+		bed = m[1]
+	}
+	return hot, bed
 }
 
 func (c *Client) consumeBedLine(line string) {
