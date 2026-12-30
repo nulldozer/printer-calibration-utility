@@ -251,11 +251,9 @@ func (s *serialUI) appendToLogs(text string, addNewline bool) {
 	if addNewline && !strings.HasSuffix(text, "\n") {
 		text += "\n"
 	}
-	ui.QueueMain(func() {
-		if s.serialTabUI != nil && s.serialTabUI.log != nil {
-			s.serialTabUI.log.Append(text)
-		}
-	})
+	if s.serialTabUI != nil {
+		s.serialTabUI.onLog(text)
+	}
 }
 
 func (s *serialUI) setStatus(text string) {

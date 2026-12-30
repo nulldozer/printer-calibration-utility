@@ -3,16 +3,21 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/andlabs/ui"
 
 	"github.com/nulldozer/printer-calibration-utility/printer"
 )
 
+// logInterval is the time between updates of the monitor's text.
+const logInterval = 200 * time.Millisecond
+
 type serialTab struct {
 	client     *printer.Client
 	hint       *ui.Label
 	log        *ui.MultilineEntry
+	logBuf     logBuffer
 	inputEntry *ui.Entry
 	sendBtn    *ui.Button
 }
@@ -90,12 +95,24 @@ func (t *serialTab) sendLine() {
 	})
 }
 
+// onLog shows text in the monitor within logInterval. Any goroutine.
 func (t *serialTab) onLog(text string) {
-	ui.QueueMain(func() {
-		if t.log != nil {
-			t.log.Append(text)
-		}
-	})
+	if t.logBuf.add(text) {
+		time.AfterFunc(logInterval, func() { ui.QueueMain(t.flushLog) })
+	}
+}
+
+// flushLog shows the buffered text. UI thread only.
+func (t *serialTab) flushLog() {
+	text, replace := t.logBuf.take()
+	if t.log == nil {
+		return
+	}
+	if replace {
+		t.log.SetText(text)
+	} else {
+		t.log.Append(text)
+	}
 }
 
 func (t *serialTab) OnConnectionChanged(connected bool) {
