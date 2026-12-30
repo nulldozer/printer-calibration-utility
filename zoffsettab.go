@@ -113,6 +113,7 @@ func (t *zOffsetTab) applyOffset() {
 		return
 	}
 	_ = t.client.SaveSettings()
+	_ = t.client.SendRaw("G28")
 	t.enableStage2(false)
 }
 
