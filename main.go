@@ -26,6 +26,8 @@ type serialUI struct {
 	zTabUI        *zOffsetTab
 	tempTabUI     *tempTab
 	bedTabUI      *bedLevelTab
+	manualTabUI   *manualTab
+	coldChecker   *coldFilter
 
 	ports     []string
 	baudRates []int
@@ -87,9 +89,18 @@ func (s *serialUI) buildUI() {
 	s.bedTabUI = newBedLevelTab(s.client)
 	s.tab.Append("Bed Leveling", s.bedTabUI.Build())
 	s.tab.SetMargined(3, true)
+	s.manualTabUI = newManualTab(s.client)
+	s.tab.Append("Manual Control", s.manualTabUI.Build())
+	s.tab.SetMargined(4, true)
 	mainBox.Append(s.tab, true)
 
 	s.refreshPorts()
+	s.coldChecker = newColdFilter(func(blocked bool) {
+		if s.manualTabUI != nil {
+			s.manualTabUI.SetColdBlocked(blocked)
+		}
+	})
+	s.client.AddLogListener(s.coldChecker.OnLog)
 	s.window.Show()
 }
 
@@ -236,6 +247,9 @@ func (s *serialUI) updateConnectionUI(connected bool) {
 	}
 	if s.bedTabUI != nil {
 		s.bedTabUI.OnConnectionChanged(connected)
+	}
+	if s.manualTabUI != nil {
+		s.manualTabUI.OnConnectionChanged(connected)
 	}
 }
 
