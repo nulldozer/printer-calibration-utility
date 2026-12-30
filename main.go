@@ -47,7 +47,7 @@ func main() {
 }
 
 func (s *serialUI) buildUI() {
-	s.window = ui.NewWindow("Printer Calibration Utility", 800, 600, true)
+	s.window = ui.NewWindow("Printer Calibration Utility", 1050, 760, true)
 	s.window.OnClosing(func(*ui.Window) bool {
 		s.client.Shutdown()
 		s.disconnect()

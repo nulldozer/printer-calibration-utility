@@ -184,11 +184,15 @@ func (c *Client) RunBedLevelingRoutine() error {
 		"M851",
 		"G28",
 		"G29 P1",
+		"G29 T",  // geometry (corners, point counts)
+		"G29 T1", // snapshot: points still NAN here are the ones P3 fills in
 		"G29 P3",
 		"G29 S0",
 		"M500", // persist storage slot 0 so the mesh is loaded at boot
 		"G29 L0",
 		"M420 S1",
+		"G29 T",  // geometry
+		"G29 T1", // report the final mesh for the plot
 	}
 	return <-c.Send(cmds...)
 }
