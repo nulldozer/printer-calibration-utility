@@ -34,10 +34,13 @@ type serialUI struct {
 }
 
 func main() {
+	client := printer.NewClient()
+	defer client.Shutdown()
+	shutdownOnSignal(client)
 	ui.Main(func() {
 		app := &serialUI{
 			baudRates: []int{250000, 115200, 57600, 38400, 19200, 9600},
-			client:    printer.NewClient(),
+			client:    client,
 		}
 		app.buildUI()
 	})
@@ -46,11 +49,13 @@ func main() {
 func (s *serialUI) buildUI() {
 	s.window = ui.NewWindow("Printer Calibration Utility", 800, 600, true)
 	s.window.OnClosing(func(*ui.Window) bool {
+		s.client.Shutdown()
 		s.disconnect()
 		ui.Quit()
 		return true
 	})
 	ui.OnShouldQuit(func() bool {
+		s.client.Shutdown()
 		s.window.Destroy()
 		return true
 	})

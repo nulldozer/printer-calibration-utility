@@ -5,20 +5,26 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	goserial "go.bug.st/serial"
 )
 
 type Client struct {
-	mu            sync.Mutex
-	port          goserial.Port
-	readStop      chan struct{}
-	logListeners  []func(string)
-	tempListeners []func(hCurrent, hTarget, bCurrent, bTarget string)
-	bedListeners  []func(string)
-	lineBuf       string
-	monitoring    bool
+	mu             sync.Mutex
+	link           *link // the open connection; see ack.go
+	logListeners   []func(string)
+	tempListeners  []func(hCurrent, hTarget, bCurrent, bTarget string)
+	bedListeners   []func(string)
+	monitoring     bool
+	hotTarget      float64
+	motion         motionState   // see motion.go
+	ackTimeout     time.Duration // 0: ackIdleTimeout (tests shorten it)
+	longAckTimeout time.Duration // 0: longAckIdleTimeout
+	bootTimeout    time.Duration // 0: bootTimeout
+	settleTimeout  time.Duration // 0: settleIdleTimeout
+	printing       atomic.Bool   // see gcodejob.go
 }
 
 func NewClient() *Client {
@@ -43,17 +49,40 @@ func (c *Client) AddBedLevelListener(f func(string)) {
 	c.bedListeners = append(c.bedListeners, f)
 }
 
+func (c *Client) AddHotTargetListener(f func(float64)) {
+	// Deprecated; left as no-op to avoid breaking callers.
+}
+
 // ClearLineBuffer drops any partially buffered serial data.
 func (c *Client) ClearLineBuffer() {
 	c.mu.Lock()
-	c.lineBuf = ""
+	l := c.link
 	c.mu.Unlock()
+	if l != nil {
+		l.mu.Lock()
+		l.lineBuf = ""
+		l.mu.Unlock()
+	}
 }
 
+// IsConnected reports whether a port is open (it may have failed since; see
+// Send).
 func (c *Client) IsConnected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.port != nil
+	return c.link != nil
+}
+
+func (c *Client) MonitoringActive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.monitoring
+}
+
+func (c *Client) HotendTarget() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hotTarget
 }
 
 func (c *Client) Connect(portName string, baud int) error {
@@ -67,65 +96,57 @@ func (c *Client) Connect(portName string, baud int) error {
 		return err
 	}
 
-	c.mu.Lock()
-	if c.port != nil {
-		c.mu.Unlock()
+	if c.IsConnected() {
 		port.Close()
 		return fmt.Errorf("already connected")
 	}
-	stop := make(chan struct{})
-	c.port = port
-	c.readStop = stop
-	c.mu.Unlock()
+	slog, path, err := openSessionLog(portName, baud)
+	if err != nil {
+		c.broadcastLog(fmt.Sprintf("Session log disabled: %v\n", err))
+	} else {
+		c.broadcastLog(fmt.Sprintf("Logging session to %s\n", path))
+	}
 
-	go c.readLoop(port, stop)
+	c.resetMotion() // connecting resets the board
+	if _, err := c.attach(port, slog, true); err != nil {
+		slog.Close()
+		port.Close()
+		return err
+	}
 	return nil
 }
 
+// Disconnect closes the connection. A running print or command fails with
+// ErrDisconnected, and so does everything queued.
 func (c *Client) Disconnect() error {
 	c.mu.Lock()
-	if c.port == nil {
-		c.mu.Unlock()
+	l := c.link
+	c.link = nil
+	c.mu.Unlock()
+	if l == nil {
 		return nil
 	}
-	if c.readStop != nil {
-		close(c.readStop)
-	}
-	port := c.port
-	c.port = nil
-	c.readStop = nil
-	c.mu.Unlock()
-	return port.Close()
-}
-
-func (c *Client) SendRaw(cmd string) error {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return nil
-	}
-	c.mu.Lock()
-	port := c.port
-	c.mu.Unlock()
-	if port == nil {
-		return fmt.Errorf("not connected")
-	}
-	payload := cmd + "\n"
-	_, err := port.Write([]byte(payload))
+	l.cancel(ErrDisconnected)
+	c.resetMotion()
+	err := l.port.Close()
+	l.slog.Close()
 	return err
 }
 
+// SendRaw queues one command (see Send) without waiting for it. It only
+// fails when not connected.
+func (c *Client) SendRaw(cmd string) error { return c.queue(cmd) }
+
 // Operations
 func (c *Client) ResetZOffset() error {
-	for _, cmd := range []string{"M851 Z0", "G28", "G0 Z0"} {
-		if err := c.SendRaw(cmd); err != nil {
-			return err
-		}
-	}
-	return nil
+	// G90: G0 Z0 must go to Z=0 even if the printer was left in relative
+	// mode. Waits until the printer has finished (homing takes a while).
+	return <-c.Send("M851 Z0", "G28", "G90", "G0 Z0")
 }
 
 func (c *Client) MoveToZ(z float64) error {
-	return c.SendRaw(fmt.Sprintf("G0 Z%.3f", z))
+	// G90: z is a position; in relative mode the steps would add up.
+	return c.queue("G90", fmt.Sprintf("G0 Z%.3f", z))
 }
 
 func (c *Client) ApplyZOffset(z float64) error {
@@ -154,6 +175,9 @@ func (c *Client) PreheatBed(temp float64) error {
 	return c.SendRaw(fmt.Sprintf("M140 S%.0f", temp))
 }
 
+// RunBedLevelingRoutine probes, fills, saves and activates the mesh. It
+// blocks until the printer has acknowledged the last command, so call it on
+// its own goroutine.
 func (c *Client) RunBedLevelingRoutine() error {
 	cmds := []string{
 		"M501",
@@ -166,55 +190,45 @@ func (c *Client) RunBedLevelingRoutine() error {
 		"G29 L0",
 		"M420 S1",
 	}
-	for _, cmd := range cmds {
-		if err := c.SendRaw(cmd); err != nil {
-			return err
-		}
-	}
-	return nil
+	return <-c.Send(cmds...)
 }
 
 func (c *Client) PrintValidationPattern() error {
 	cmds := []string{
-		"G28",                 // G26 refuses to run unless homed
+		HomeIfNeeded,          // G26 refuses to run unless homed; skip if already homed
 		"M420 L0",             // load the stored mesh (in-memory mesh is zeroed at boot otherwise)
 		"G26 H220 P0.5 L0.15", // G26 enables leveling itself
 	}
-	for _, cmd := range cmds {
-		if err := c.SendRaw(cmd); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.queue(cmds...)
 }
 
 // internal
-func (c *Client) readLoop(port goserial.Port, stop <-chan struct{}) {
+func (c *Client) readLoop(l *link) {
 	buf := make([]byte, 1024)
 	reHot := regexp.MustCompile(`T:([0-9.]+)\s*/\s*([0-9.]+)`)
 	reBed := regexp.MustCompile(`B:([0-9.]+)\s*/\s*([0-9.]+)`)
-	for {
-		select {
-		case <-stop:
-			return
-		default:
+	for l.ctx.Err() == nil {
+		n, err := l.port.Read(buf)
+		if l.ctx.Err() != nil {
+			return // closed by Disconnect
 		}
-
-		n, err := port.Read(buf)
 		if err != nil {
 			if isTimeoutError(err) {
 				continue
 			}
-			c.broadcastLog(fmt.Sprintf("Read error: %v\n", err))
-			time.Sleep(200 * time.Millisecond)
-			continue
+			// The USB device is gone ("device not configured"): fail
+			// whatever is running instead of letting it wait.
+			l.cancel(fmt.Errorf("connection lost: %w", err))
+			l.slog.Event(fmt.Sprintf("read error: %v", err))
+			c.broadcastLog(fmt.Sprintf("Read error: %v. Disconnect and reconnect.\n", err))
+			return
 		}
 		if n == 0 {
 			continue
 		}
 		data := string(buf[:n])
 		c.broadcastLog(data)
-		c.consumeDataLines(data, reHot, reBed)
+		c.consumeDataLines(l, data, reHot, reBed)
 	}
 }
 
@@ -236,13 +250,17 @@ func (c *Client) broadcastTemp(hCurrent, hTarget, bCurrent, bTarget string) {
 	}
 }
 
-func (c *Client) consumeDataLines(chunk string, reHot, reBed *regexp.Regexp) {
-	c.lineBuf += chunk
-	lines := strings.Split(c.lineBuf, "\n")
-	c.lineBuf = lines[len(lines)-1]
+func (c *Client) consumeDataLines(l *link, chunk string, reHot, reBed *regexp.Regexp) {
+	l.mu.Lock()
+	l.lineBuf += chunk
+	lines := strings.Split(l.lineBuf, "\n")
+	l.lineBuf = lines[len(lines)-1]
+	l.mu.Unlock()
 	complete := lines[:len(lines)-1]
 
 	for _, line := range complete {
+		l.slog.Received(line)
+		c.noteAckLine(l, line)
 		c.consumeTempLine(line, reHot, reBed)
 		c.consumeBedLine(line)
 	}

@@ -81,7 +81,7 @@ func (t *serialTab) sendLine() {
 	}
 
 	if err := t.client.SendRaw(text); err != nil {
-		t.onLog(fmt.Sprintf("Write failed: %v\n", err))
+		t.onLog(fmt.Sprintf("Not sent: %v\n", err))
 		return
 	}
 	t.onLog("> " + text + "\n")
