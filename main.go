@@ -27,6 +27,7 @@ type serialUI struct {
 	tempTabUI     *tempTab
 	bedTabUI      *bedLevelTab
 	manualTabUI   *manualTab
+	printTabUI    *printTab
 	coldChecker   *coldFilter
 
 	ports     []string
@@ -92,6 +93,9 @@ func (s *serialUI) buildUI() {
 	s.manualTabUI = newManualTab(s.client)
 	s.tab.Append("Manual Control", s.manualTabUI.Build())
 	s.tab.SetMargined(4, true)
+	s.printTabUI = newPrintTab(s.client, s.window)
+	s.tab.Append("Print", s.printTabUI.Build())
+	s.tab.SetMargined(5, true)
 	mainBox.Append(s.tab, true)
 
 	s.refreshPorts()
@@ -250,6 +254,9 @@ func (s *serialUI) updateConnectionUI(connected bool) {
 	}
 	if s.manualTabUI != nil {
 		s.manualTabUI.OnConnectionChanged(connected)
+	}
+	if s.printTabUI != nil {
+		s.printTabUI.OnConnectionChanged(connected)
 	}
 }
 
